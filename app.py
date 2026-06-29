@@ -12,45 +12,132 @@ The published Drill page is the canonical task list. The autograder verifies
 the metrics surface, header behavior, and a JSON log line is emitted.
 """
 
+import contextvars
+import json
+import logging
+import time
+import uuid
+
 from fastapi import FastAPI
+from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
 from pydantic import BaseModel
-
-# TODO: import Counter, Gauge, Histogram, make_asgi_app from prometheus_client.
-
-# TODO: import uuid, json, logging, time, contextvars as you need them.
+from starlette.middleware.base import BaseHTTPMiddleware
 
 
-# TODO: declare requests_total Counter (labels: path, status) at module scope.
-# TODO: declare request_latency_seconds Histogram at module scope.
-#       Labels: ["path"]. Use this explicit bucket sequence
-#       (do NOT use prometheus_client.Histogram's DEFAULT_BUCKETS --
-#       the published Drill guide pins these exact values):
-#         buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
-# TODO: declare inflight_requests Gauge (no labels) at module scope.
+# ---------------------------------------------------------------------------
+# Prometheus metrics
+# ---------------------------------------------------------------------------
+# Counter: counts completed HTTP requests, grouped by path and status code.
+requests_total = Counter(
+    "requests_total",
+    "Total HTTP requests",
+    ["path", "status"],
+)
+
+# Histogram: records request latency in seconds, grouped by path.
+# The assignment requires this exact bucket sequence, not DEFAULT_BUCKETS.
+request_latency_seconds = Histogram(
+    "request_latency_seconds",
+    "Request latency in seconds",
+    ["path"],
+    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+)
+
+# Gauge: tracks how many requests are currently being processed.
+inflight_requests = Gauge(
+    "inflight_requests",
+    "In-flight requests",
+)
 
 
-# TODO: declare a module-level ContextVar named request_id_var (default "").
+# ---------------------------------------------------------------------------
+# Request context
+# ---------------------------------------------------------------------------
+# ContextVar keeps the request id isolated per request, even if multiple
+# requests are handled concurrently.
+request_id_var = contextvars.ContextVar("request_id", default="")
 
 
-# TODO: implement RequestIdMiddleware.
-#   - On entry: generate uuid4().hex and store it in request_id_var.
-#   - On response: set the X-Request-ID header.
+# ---------------------------------------------------------------------------
+# Middlewares
+# ---------------------------------------------------------------------------
+class RequestIdMiddleware(BaseHTTPMiddleware):
+    """Generate a unique request id and attach it to every response."""
+
+    async def dispatch(self, request, call_next):
+        request_id = uuid.uuid4().hex
+        token = request_id_var.set(request_id)
+
+        try:
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = request_id
+            return response
+        finally:
+            # Reset the ContextVar so this request id cannot leak
+            # into a later request.
+            request_id_var.reset(token)
 
 
-# TODO: implement StructuredLoggingMiddleware.
-#   - Time the request.
-#   - Emit one JSON line at INFO level via the logging module with keys:
-#     ts, level, request_id, path, status, latency_ms.
-#   - Do NOT use print(...).
+class StructuredLoggingMiddleware(BaseHTTPMiddleware):
+    """Emit one JSON-formatted log line for each request."""
+
+    async def dispatch(self, request, call_next):
+        start = time.perf_counter()
+        response = None
+
+        try:
+            response = await call_next(request)
+            return response
+        finally:
+            latency_ms = (time.perf_counter() - start) * 1000
+            status_code = response.status_code if response is not None else 500
+
+            log_record = {
+                "ts": time.time(),
+                "level": "INFO",
+                "request_id": request_id_var.get(),
+                "path": request.url.path,
+                "status": status_code,
+                "latency_ms": round(latency_ms, 3),
+            }
+
+            # Use logging, not print, because the autograder captures logs
+            # through pytest's caplog fixture.
+            logging.getLogger("app").info(json.dumps(log_record))
 
 
-# TODO: implement MetricsMiddleware.
-#   - On entry: increment inflight_requests.
-#   - Time the handler.
-#   - On exit (try/finally): decrement inflight_requests, increment
-#     requests_total.labels(path=..., status=...).inc(),
-#     call request_latency_seconds.labels(path=...).observe(elapsed).
+class MetricsMiddleware(BaseHTTPMiddleware):
+    """Update Prometheus metrics around each request."""
 
+    async def dispatch(self, request, call_next):
+        path = request.url.path
+        start = time.perf_counter()
+        response = None
+
+        # Do not count the metrics scrape itself as an in-flight app request.
+        # Otherwise /metrics will often report inflight_requests as 1.0 while
+        # it is being scraped.
+        track_inflight = not path.startswith("/metrics")
+
+        if track_inflight:
+            inflight_requests.inc()
+
+        try:
+            response = await call_next(request)
+            return response
+        finally:
+            elapsed_seconds = time.perf_counter() - start
+            status_code = response.status_code if response is not None else 500
+
+            if track_inflight:
+                inflight_requests.dec()
+
+            requests_total.labels(
+                path=path,
+                status=str(status_code),
+            ).inc()
+
+            request_latency_seconds.labels(path=path).observe(elapsed_seconds)
 
 class EchoRequest(BaseModel):
     message: str
@@ -59,11 +146,22 @@ class EchoRequest(BaseModel):
 app = FastAPI(title="M11 Drill — Toy FastAPI Service")
 
 
-# TODO: wire the three middlewares onto `app` in the correct order.
-#       Last add_middleware is outermost (request-id outer, metrics inner).
+# ---------------------------------------------------------------------------
+# Middleware wiring
+# ---------------------------------------------------------------------------
+# Starlette/FastAPI makes the last added middleware the outermost one.
+# Runtime order:
+# RequestIdMiddleware -> StructuredLoggingMiddleware -> MetricsMiddleware -> route
+app.add_middleware(MetricsMiddleware)
+app.add_middleware(StructuredLoggingMiddleware)
+app.add_middleware(RequestIdMiddleware)
 
 
-# TODO: mount /metrics on `app` using make_asgi_app().
+# ---------------------------------------------------------------------------
+# Prometheus /metrics endpoint
+# ---------------------------------------------------------------------------
+# Mount Prometheus' ASGI app so monitoring tools can scrape metrics.
+app.mount("/metrics", make_asgi_app())
 
 
 # ---------------------------------------------------------------------------
